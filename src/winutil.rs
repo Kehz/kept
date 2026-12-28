@@ -341,6 +341,9 @@ pub fn set_autostart(_on: bool) -> Result<(), String> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Monitor {
+    /// Top left corner on the desktop.
+    pub x: i32,
+    pub y: i32,
     pub width: i32,
     pub height: i32,
     pub primary: bool,
@@ -359,7 +362,7 @@ pub fn list_monitors() -> Vec<Monitor> {
             mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
             if GetMonitorInfoW(m, &mut mi) != 0 {
                 let r = mi.rcMonitor;
-                out.push(Monitor { width: r.right - r.left, height: r.bottom - r.top, primary: mi.dwFlags & 1 != 0 });
+                out.push(Monitor { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top, primary: mi.dwFlags & 1 != 0 });
             }
             1
         }
@@ -376,6 +379,50 @@ pub fn list_monitors() -> Vec<Monitor> {
 pub fn list_monitors() -> Vec<Monitor> {
     Vec::new()
 }
+
+/// Make Windows send the screen capture a fresh picture of monitor `index` although nothing on it
+/// changed: shows a single, practically invisible pixel in its corner for a moment. It can't be
+/// clicked, never takes the focus, and is gone again when this returns.
+#[cfg(windows)]
+pub fn nudge_monitor(index: usize) {
+    use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, LWA_ALPHA, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, ShowWindow, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    };
+    const SS_BLACKRECT: u32 = 4;
+    let Some(m) = list_monitors().into_iter().nth(index) else { return };
+    let class: Vec<u16> = "Static\0".encode_utf16().collect();
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP | SS_BLACKRECT,
+            m.x,
+            m.y,
+            1,
+            1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA); // 1 of 255: can't be seen
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        UpdateWindow(hwnd);
+        // Long enough for the screen to be drawn with it at least once. Showing and removing it
+        // are two changes, so the capture gets two pictures (`fps` needs a second one to go on).
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        DestroyWindow(hwnd);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn nudge_monitor(_index: usize) {}
 
 /// Calls `f` with whether the screen is on: once right away, then each time Windows turns it off
 /// or on. Windows does the telling, so this costs nothing in between.
