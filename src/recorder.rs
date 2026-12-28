@@ -113,6 +113,11 @@ struct Inner {
     manual_on: AtomicBool,
     /// Audio track names, re-applied when remuxing (MPEG-TS can't store them).
     track_titles: Vec<String>,
+    /// Capturing a whole monitor with Windows Graphics Capture: which one. It only sends a picture
+    /// when something on screen changes, so the monitor thread asks for one when it goes quiet.
+    nudge: Option<usize>,
+    /// Capturing one window that way: no picture may simply mean the window isn't changing.
+    may_be_still: bool,
     /// The screen capture resizes on the GPU (`gpu_resize`); if FFmpeg fails right away with
     /// that, the next start goes back to the CPU path.
     gpu_scale: bool,
@@ -122,6 +127,9 @@ struct Inner {
 
 /// Set when FFmpeg couldn't resize in the screen capture on this PC: later captures use the CPU path.
 static GPU_SCALE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// No video for this long: ask Windows for a fresh picture (see `Inner::nudge`).
+const STILL_AFTER: Duration = Duration::from_secs(1);
 
 const AUDIO_SYSTEM: &str = "system audio";
 const AUDIO_MIC: &str = "microphone";
@@ -202,7 +210,12 @@ impl Recorder {
             })
             .collect();
         let audio_kinds: Vec<Kind> = audio.iter().map(|a| a.kind).collect();
-        let feeder = (!audio.is_empty()).then(|| Feeder::start(audio, opts, endpoint));
+        let nudge = match &source {
+            VideoSource::Wgc { monitor: Some(m), hwnd: None } => Some(*m as usize),
+            _ => None,
+        };
+        let may_be_still = matches!(source, VideoSource::Wgc { hwnd: Some(_), .. });
+        let feeder = (!audio.is_empty()).then(|| Feeder::start(audio, opts, endpoint, may_be_still));
 
         let inner = Arc::new(Inner {
             tools,
@@ -221,6 +234,8 @@ impl Recorder {
             buf_chunks: AtomicU32::new(0),
             manual_on: AtomicBool::new(false),
             track_titles,
+            nudge,
+            may_be_still,
             gpu_scale,
             stopping: AtomicBool::new(false),
             exited: AtomicBool::new(false),
@@ -276,8 +291,13 @@ impl Recorder {
         std::thread::spawn(move || {
             let started = Instant::now();
             let mut warned = false;
+            let (mut seen, mut last_out) = (0, Instant::now());
             loop {
                 std::thread::sleep(Duration::from_millis(300));
+                let now = inner.bytes_in.load(Ordering::Relaxed);
+                if now != seen {
+                    (seen, last_out) = (now, Instant::now());
+                }
                 let status = inner.child.lock().unwrap().try_wait();
                 if let Ok(Some(st)) = status {
                     inner.exited.store(true, Ordering::Relaxed);
@@ -301,12 +321,26 @@ impl Recorder {
                         "Audio fell out of step with the video (PC asleep, or FFmpeg stopped reading): restarting the capture.".into(),
                     ));
                 }
+                // Nothing on screen is changing (never the case in a running game, so this does
+                // nothing then). Without a picture now and then, FFmpeg stops altogether: the
+                // replay falls behind, and the audio waiting for it piles up.
+                if let Some(m) = inner.nudge
+                    && last_out.elapsed() > STILL_AFTER
+                    && !inner.stopping.load(Ordering::Relaxed)
+                {
+                    crate::winutil::nudge_monitor(m);
+                }
                 if !warned && started.elapsed() > Duration::from_secs(8) && inner.bytes_in.load(Ordering::Relaxed) == 0 {
                     warned = true; // nothing after 8 s: almost always a capture/encoder problem
                     let tail = inner.stderr_tail.lock().unwrap().join("\n");
-                    if inner.gpu_scale && !inner.stopping.load(Ordering::Relaxed) {
+                    // Only when FFmpeg complained: silence alone says nothing about the resizing.
+                    if inner.gpu_scale && !tail.is_empty() && !inner.stopping.load(Ordering::Relaxed) {
                         gpu_scale_failed(&inner, &tail);
                         continue; // the restart stops this capture
+                    }
+                    if inner.may_be_still && tail.is_empty() {
+                        let _ = inner.events.send(Event::Info("Waiting for something to change in the captured window.".into()));
+                        continue;
                     }
                     let _ = inner.events.send(Event::Error(format!(
                         "FFmpeg isn't producing video.\n{}",
@@ -818,11 +852,20 @@ pub fn build_capture_args(
         if cfg.output_height > 0 { format!("scale=-2:{}", cfg.output_height) } else { "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string() };
     // Windows Graphics Capture only delivers a frame when the content changes; `fps` turns that
     // into a steady frame rate (duplicating when idle) so the segments stay evenly timed.
-    let steady = if matches!(source, VideoSource::Wgc { .. }) { format!("fps={fps},") } else { String::new() };
+    // When frames are copied to the CPU, `fps` comes last: its duplicates then share one picture.
+    // Before the copy, each duplicate became a full picture of its own, and filling a quiet spell
+    // took gigabytes. `select` drops what `fps` would drop anyway before the costly part.
+    let (thin, steady) = if matches!(source, VideoSource::Wgc { .. }) {
+        let slot = |t: &str| format!("floor({t}*{fps}+0.5)");
+        (format!("select='isnan(prev_selected_t)+gt({},{})',", slot("t"), slot("prev_selected_t")), format!(",fps={fps}"))
+    } else {
+        (String::new(), String::new())
+    };
     graph.push(match (gpu_frames, zero_copy) {
-        (true, true) => format!("[0:v]{steady}null[v]"),
-        (true, false) if resize.is_some() => format!("[0:v]{steady}hwdownload,format=bgra,format=yuv420p[v]"),
-        (true, false) => format!("[0:v]{steady}hwdownload,format=bgra,{scale},format=yuv420p[v]"),
+        (true, true) if steady.is_empty() => "[0:v]null[v]".into(),
+        (true, true) => format!("[0:v]fps={fps}[v]"),
+        (true, false) if resize.is_some() => format!("[0:v]{thin}hwdownload,format=bgra,format=yuv420p{steady}[v]"),
+        (true, false) => format!("[0:v]{thin}hwdownload,format=bgra,{scale},format=yuv420p{steady}[v]"),
         (false, _) => format!("[0:v]{scale},format=yuv420p[v]"),
     });
     // The audio input is already 48 kHz and paced; channels: [a L,R][b L,R][mix L,R] for two sources.
@@ -881,6 +924,25 @@ pub fn build_capture_args(
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+    /// Copying frames to the CPU: `fps` has to come last, so the duplicates it makes for a still
+    /// screen share one picture (they took gigabytes when each was converted by itself).
+    #[test]
+    fn duplicates_are_made_after_the_cpu_copy() {
+        let mut c = Config::default();
+        c.fps = 60;
+        c.output_height = 1080;
+        let src = VideoSource::Wgc { monitor: Some(0), hwnd: None };
+        for (enc, resize) in [("h264_nvenc", None), ("libx264", None), ("libx264", Some((1920, 1080)))] {
+            let args = build_capture_args(&c, enc, &[], &src, resize);
+            let graph = args.iter().find(|a| a.starts_with("[0:v]")).unwrap();
+            println!("{graph}");
+            assert!(graph.ends_with("format=yuv420p,fps=60[v]"), "{graph}");
+            assert!(graph.find("select=") < graph.find("hwdownload"), "{graph}");
+        }
+        let args = build_capture_args(&c, "h264_nvenc", &[], &src, Some((1920, 1080)));
+        assert!(args.contains(&"[0:v]fps=60[v]".to_string()), "straight to the encoder on the GPU");
+    }
+
     #[test]
     #[ignore = "needs local test media in /tmp/t"]
     fn print_capture_args() {
@@ -911,6 +973,43 @@ mod tests {
 #[allow(clippy::field_reassign_with_default)]
 mod ram_tests {
     use super::*;
+
+    /// A screen where nothing changes still has to give steady video. Run by hand on a PC, with a
+    /// still picture on monitor `KEPT_TEST_MONITOR` (0 = first): `cargo test still_screen -- --ignored --nocapture`
+    #[test]
+    #[ignore = "captures a real, still monitor for 40 s"]
+    fn still_screen_keeps_recording() {
+        let tools = Tools::locate("").unwrap();
+        let monitor = std::env::var("KEPT_TEST_MONITOR").ok().and_then(|m| m.parse().ok()).unwrap_or(0);
+        // straight on the GPU, resized on the GPU then copied, copied then resized on the CPU
+        for (name, encoder, cpu) in [("nvenc", "h264_nvenc", false), ("x264", "libx264", false), ("nvenc, CPU resize", "h264_nvenc", true)]
+        {
+            let mut cfg = Config::default();
+            cfg.output_dir = std::env::temp_dir().join("kept_stilltest");
+            (cfg.fps, cfg.output_height, cfg.monitor_index, cfg.record_mic) = (60, 1080, monitor, false);
+            GPU_SCALE_FAILED.store(cpu, Ordering::Relaxed);
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let rec = Recorder::start(tools.clone(), cfg, encoder.into(), tx).unwrap();
+            let mut secs = Vec::new();
+            for _ in 0..12 {
+                std::thread::sleep(Duration::from_secs(1));
+                secs.push(rec.buffered_secs());
+            }
+            rec.shutdown();
+            let mut errors = Vec::new();
+            while let Ok(e) = rx.recv_timeout(Duration::from_secs(8)) {
+                match e {
+                    Event::Stopped => break,
+                    Event::Error(e) | Event::Restart(e) => errors.push(e),
+                    _ => {}
+                }
+            }
+            println!("{name}: seconds kept, once a second: {secs:?} {errors:?}");
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            assert!(*secs.last().unwrap() >= 8, "{name}: the video fell behind: {secs:?}");
+        }
+        GPU_SCALE_FAILED.store(false, Ordering::Relaxed);
+    }
 
     #[test]
     #[ignore = "runs a 9 s live FFmpeg stream"]
@@ -989,6 +1088,8 @@ mod ram_tests {
             buf_chunks: AtomicU32::new(0),
             manual_on: AtomicBool::new(false),
             track_titles: vec!["Mixed".into(), "System".into(), "Microphone".into()],
+            nudge: None,
+            may_be_still: false,
             gpu_scale: false,
             stopping: AtomicBool::new(false),
             exited: AtomicBool::new(false),

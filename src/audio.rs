@@ -375,7 +375,8 @@ pub struct Feeder {
 
 impl Feeder {
     /// Stream the sources to FFmpeg through `endpoint` once FFmpeg opens it.
-    pub fn start(mut sources: Vec<AudioSource>, opts: Vec<SourceOpts>, endpoint: Endpoint) -> Self {
+    /// `may_be_still`: the picture can rightly stand still for long (see `MAX_BACKLOG_MS`).
+    pub fn start(mut sources: Vec<AudioSource>, opts: Vec<SourceOpts>, endpoint: Endpoint, may_be_still: bool) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let srcs: Vec<(Ring, f64, SourceOpts)> =
             sources.iter_mut().zip(opts).filter_map(|(s, o)| s.ring.take().map(|r| (r, s.rate as f64 / OUT_RATE as f64, o))).collect();
@@ -388,7 +389,7 @@ impl Feeder {
         let url = endpoint.url.clone();
         let thread = std::thread::spawn(move || {
             if let Some(out) = endpoint.connect(&st) {
-                feed(srcs, out, st, lv, rsy);
+                feed(srcs, out, st, lv, rsy, may_be_still);
             }
         });
         Self { sources, levels, resync, stop, url, thread: Some(thread) }
@@ -433,7 +434,8 @@ const MAX_GAP_MS: u64 = 5_000;
 /// still desktop can go a minute with only the taskbar clock ticking). That audio is kept here
 /// and handed over once frames come again, so the two stay in step without a restart. Memory is
 /// only used while the screen is still (about 1.2 MB a second with three tracks) and is freed as
-/// soon as FFmpeg reads it. Past this, the capture is restarted as before.
+/// soon as FFmpeg reads it. Past this it is dropped and the capture restarted: right away, or
+/// when capturing a window (which can stay still for hours) once its picture moves again.
 const MAX_BACKLOG_MS: u64 = if cfg!(test) { 3_000 } else { 90_000 };
 /// Spare write buffers kept for reuse, so a steady stream doesn't allocate.
 const SPARE_BUFFERS: usize = 8;
@@ -469,7 +471,9 @@ fn write_frames(out: &mut dyn Write, mut buf: &[u8], stop: &AtomicBool) -> bool 
 /// Hands audio to FFmpeg on its own thread, so the clock-paced feeder never blocks on the pipe.
 /// Chunks wait in a queue while FFmpeg isn't reading; `backlog` counts their bytes.
 struct PipeWriter {
-    tx: std::sync::mpsc::Sender<Vec<u8>>,
+    tx: crossbeam_channel::Sender<Vec<u8>>,
+    /// The other end of `tx`, to empty the queue when it's given up on.
+    queued: crossbeam_channel::Receiver<Vec<u8>>,
     spare: std::sync::mpsc::Receiver<Vec<u8>>,
     backlog: Arc<AtomicU64>,
     gone: Arc<AtomicBool>,
@@ -477,7 +481,8 @@ struct PipeWriter {
 
 impl PipeWriter {
     fn start(mut sock: Box<dyn Write + Send>, stop: Arc<AtomicBool>) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+        let queued = rx.clone();
         let (spare_tx, spare) = std::sync::mpsc::sync_channel::<Vec<u8>>(SPARE_BUFFERS);
         let backlog = Arc::new(AtomicU64::new(0));
         let gone = Arc::new(AtomicBool::new(false));
@@ -497,7 +502,7 @@ impl PipeWriter {
             }
             let _ = sock.flush();
         });
-        Self { tx, spare, backlog, gone }
+        Self { tx, queued, spare, backlog, gone }
     }
 
     /// An empty buffer for `len` bytes (a reused one when there is one). Sized to fit, so a
@@ -517,6 +522,13 @@ impl PipeWriter {
         self.tx.send(buf).is_ok()
     }
 
+    /// Throw away what FFmpeg hasn't read. Only the write it is blocking stays in the backlog.
+    fn discard(&self) {
+        for buf in self.queued.try_iter() {
+            self.backlog.fetch_sub(buf.len() as u64, Ordering::Relaxed);
+        }
+    }
+
     fn backlog_bytes(&self) -> u64 {
         self.backlog.load(Ordering::Relaxed)
     }
@@ -528,6 +540,7 @@ fn feed(
     stop: Arc<AtomicBool>,
     levels: Arc<Vec<std::sync::atomic::AtomicU32>>,
     resync: Arc<AtomicBool>,
+    may_be_still: bool,
 ) {
     let pipe = PipeWriter::start(sock, stop.clone());
     let mut rs: Vec<Rs> = srcs
@@ -554,6 +567,7 @@ fn feed(
     let mut per_src: Vec<Vec<[f32; 2]>> = vec![Vec::new(); n_src];
     let max_backlog = rate * MAX_BACKLOG_MS / 1000 * out_ch as u64 * 4; // bytes
     let mut backlog_full = false;
+    let mut waiting = false; // for FFmpeg to read again
 
     while !stop.load(Ordering::Relaxed) {
         // 5 ms passes: devices deliver every ~10 ms, and waking at the same rate as them
@@ -660,12 +674,25 @@ fn feed(
         }
         debug_assert_eq!(bytes.len(), n as usize * out_ch * 4);
         written += n;
+        if backlog_full {
+            // Given up on this capture. A still window: restart as soon as FFmpeg reads again.
+            if waiting && pipe.backlog_bytes() == 0 {
+                waiting = false;
+                resync.store(true, Ordering::Relaxed);
+            }
+            continue;
+        }
         if pipe.backlog_bytes() + bytes.len() as u64 > max_backlog {
-            // FFmpeg hasn't read audio for a long time (still screen, or FFmpeg is stuck):
-            // stop holding more and ask for a restart, as after a sleep.
-            if !backlog_full {
-                backlog_full = true;
-                crate::logfile::write(&format!("FFmpeg hasn't read audio for {} s: restarting the capture.", MAX_BACKLOG_MS / 1000), true);
+            // FFmpeg hasn't read audio for a long time (still picture, or FFmpeg is stuck): stop
+            // holding it and ask for a restart, as after a sleep.
+            backlog_full = true;
+            pipe.discard();
+            let secs = MAX_BACKLOG_MS / 1000;
+            if may_be_still {
+                waiting = true;
+                crate::logfile::write(&format!("No new picture for {secs} s: the capture restarts when there is one."), false);
+            } else {
+                crate::logfile::write(&format!("FFmpeg hasn't read audio for {secs} s: restarting the capture."), true);
                 resync.store(true, Ordering::Relaxed);
             }
             continue;
@@ -750,6 +777,7 @@ pub(super) mod tests {
                 st,
                 Arc::new(vec![std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]),
                 Arc::new(AtomicBool::new(false)),
+                false,
             )
         });
         let (mut s, _) = l.accept().unwrap();
@@ -829,7 +857,7 @@ pub(super) mod tests {
 
     /// Runs the feeder for `run` into a sink that blocks for `stall` on its first write (FFmpeg
     /// not reading while the screen is still). Returns (restart asked, seconds of audio sent).
-    fn run_stalled(stall: Duration, run: Duration) -> (bool, f64) {
+    fn run_stalled(stall: Duration, run: Duration, may_be_still: bool) -> (bool, f64) {
         let stop = Arc::new(AtomicBool::new(false));
         let sys = fake(48_000, 440.0, stop.clone(), None);
         let mic = fake(48_000, 880.0, stop.clone(), None);
@@ -844,9 +872,11 @@ pub(super) mod tests {
                 st,
                 Arc::new(vec![std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]),
                 rs,
+                may_be_still,
             )
         });
         std::thread::sleep(run);
+        let restart = resync.load(Ordering::Relaxed); // before the lock: a stalled write holds it
         let w = writes.lock().unwrap().clone();
         stop.store(true, Ordering::Relaxed);
         h.join().unwrap();
@@ -855,13 +885,13 @@ pub(super) mod tests {
         println!("{} writes, {total} bytes, biggest {biggest}", w.len());
         assert_eq!(total % 24, 0, "stream must stay whole 6-channel frames");
         assert!(biggest <= 4800 * 24, "one write was {biggest} bytes");
-        (resync.load(Ordering::Relaxed), total as f64 / 24.0 / 48_000.0)
+        (restart, total as f64 / 24.0 / 48_000.0)
     }
 
     #[test]
     fn still_screen_keeps_audio_in_step() {
         // FFmpeg stops reading for 2 s, then catches up: everything arrives, no restart.
-        let (resync, secs) = run_stalled(Duration::from_secs(2), Duration::from_secs(4));
+        let (resync, secs) = run_stalled(Duration::from_secs(2), Duration::from_secs(4), false);
         assert!(!resync, "a short stall shouldn't restart the capture");
         assert!(secs > 3.7, "only {secs:.2} s of audio arrived (should be ~4 s, gap-free)");
     }
@@ -869,9 +899,17 @@ pub(super) mod tests {
     #[test]
     fn stall_past_backlog_limit_restarts() {
         // Held audio is capped (3 s in tests): past that, ask for a restart and stop holding more.
-        let (resync, secs) = run_stalled(Duration::from_secs(6), Duration::from_secs(8));
+        let (resync, secs) = run_stalled(Duration::from_secs(6), Duration::from_secs(5), false);
         assert!(resync, "a stall past the backlog limit should ask for a restart");
-        assert!(secs < 6.0, "sent {secs:.2} s: the backlog should have been capped");
+        assert!(secs < 1.0, "sent {secs:.2} s: the held audio should have been dropped");
+    }
+
+    #[test]
+    fn still_window_restarts_once_it_moves() {
+        let (resync, _) = run_stalled(Duration::from_secs(7), Duration::from_secs(5), true);
+        assert!(!resync, "nothing to restart for while the window is still");
+        let (resync, _) = run_stalled(Duration::from_secs(5), Duration::from_secs(6), true);
+        assert!(resync, "the picture is back: restart");
     }
 }
 
@@ -905,6 +943,7 @@ mod pipe_tests {
                 st,
                 Arc::new(vec![std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)]),
                 Arc::new(AtomicBool::new(false)),
+                false,
             );
         });
         let status = child.wait().unwrap();
